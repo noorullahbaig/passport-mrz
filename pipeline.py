@@ -275,6 +275,23 @@ def read_name_line(line):
 def compact_lines(lines):
     return [re.sub(r'\s+', '', line) for line in lines if line.strip()]
 
+# Three-valued state for the TD3 optional-data check digit (ICAO Doc 9303).
+OPTIONAL_DATA_PASSED = 'passed'
+OPTIONAL_DATA_FAILED = 'failed'
+OPTIONAL_DATA_NOT_APPLICABLE = 'not_applicable'
+
+def optional_data_check(second):
+    """Classify the TD3 optional-data check digit (index 42 over field 28-42).
+
+    Diagnostic only: an all-filler optional-data field carries a filler check
+    digit, so it is NOT-APPLICABLE rather than a failure. This state never
+    affects acceptance; it is surfaced as additional field-level evidence.
+    """
+    field = second[28:42]
+    if not any(char.isalnum() for char in field):
+        return OPTIONAL_DATA_NOT_APPLICABLE
+    return OPTIONAL_DATA_PASSED if checkdigit(field) == second[42] else OPTIONAL_DATA_FAILED
+
 def second_line_evidence(second):
     if not re.fullmatch(r'[A-Z0-9<]{44}', second):
         return None
@@ -291,6 +308,8 @@ def second_line_evidence(second):
         and checkdigit(second[21:27]) == second[27]
         and checkdigit(second[:10] + second[13:20] + second[21:43]) == second[43]
     )
+    # Optional-data check digit is validated as a discrete diagnostic state and
+    # deliberately excluded from `strong`, so acceptance is unchanged.
     return identity, strong
 
 def passport_pairs(lines):

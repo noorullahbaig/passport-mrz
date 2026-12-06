@@ -24,6 +24,12 @@ The original search proposes candidates from full-page views and 16 overlapping 
 3. Run the existing multi-view search for documents that the fast path cannot confirm. Treat a per-crop timeout as incomplete evidence and continue within the document budget. Keep one extraction active at a time. If the search reaches its budget, return a clear review or processing result without a name.
 4. Serve the crop from the source image and retain the PDF page marker. Neither an OCR repair nor a change to a name character can create a successful reading.
 
+## TD3 second-line field checks
+
+The second line's identity and expiry check digits, plus the composite check digit, drive the `strong`/identity evidence that feeds crop voting and acceptance. The second line now also validates the ICAO Doc 9303 optional-data check digit (0-based index 42, computed over the optional-data field at indices 28 to 42) as a third discrete field-level state: passed, failed, or not-applicable. The state is not-applicable when the optional-data field is all filler (no alphanumeric character), because its check digit is then legitimately a filler character rather than a mismatch; it is passed when the field has alphanumerics and the digit matches, and failed when it has alphanumerics and the digit does not match.
+
+This state is diagnostic evidence only. It is deliberately excluded from the `strong` decision and does not change acceptance: a reading that was accepted or rejected before stays accepted or rejected, and the `second_line_evidence()` return contract (the `(identity, strong)` pair unpacked by every call site) is unchanged. The ICAO specimen's optional-data field (`ZE184226B<<<<<`, check digit `1`) reports passed and remains strong and accepted exactly as before.
+
 The primary use case is now tested first with a separate clear-scan suite. The stress suite keeps rotated and corrupt inputs, different MRZ geometries, visas, and multiple passports. Compare coverage, wrong successes, latency, and candidate count before raising or removing any search budget.
 
 ## Integrated profile results

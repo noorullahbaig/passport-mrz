@@ -8,6 +8,8 @@ from PIL import Image
 from pipeline import (
     Config, NeuralDetector, checkdigit, detect_page, extract, render, parse_lines,
     InputError, ProcessingError, read_crop, rotated_view, warp,
+    optional_data_check, second_line_evidence,
+    OPTIONAL_DATA_PASSED, OPTIONAL_DATA_FAILED, OPTIONAL_DATA_NOT_APPLICABLE,
 )
 
 A='P<UTOERIKSSON<<ANNA<MARIA'.ljust(44,'<')
@@ -342,6 +344,52 @@ class PipelineTests(unittest.TestCase):
             result = read_crop(crop, 0, time.monotonic() + 15)
         self.assertEqual(result.name, EXPECTED)
         self.assertFalse(result.strong)
+
+    def test_optional_data_check_passes_for_icao_specimen_without_changing_acceptance(self):
+        # Fixture B has a valid optional-data field 'ZE184226B<<<<<' with digit '1'.
+        self.assertEqual(B[28:42], 'ZE184226B<<<<<')
+        self.assertEqual(optional_data_check(B), OPTIONAL_DATA_PASSED)
+        # Acceptance is unchanged: the specimen still parses and stays strong.
+        self.assertEqual(parse_lines([A, B])[0], EXPECTED)
+        self.assertTrue(parse_lines([A, B])[-1])
+        self.assertEqual(second_line_evidence(B), ('L898902C3740812', True))
+
+    def test_optional_data_check_is_not_applicable_for_all_filler_field(self):
+        filler = B[:28] + '<' * 14 + '<' + B[43]
+        self.assertEqual(len(filler), 44)
+        # Keep the composite check digit consistent so `strong` is unaffected.
+        filler = (filler[:43]
+                  + checkdigit(filler[:10] + filler[13:20] + filler[21:43]))
+        self.assertEqual(filler[28:42], '<' * 14)
+        self.assertEqual(optional_data_check(filler), OPTIONAL_DATA_NOT_APPLICABLE)
+        # Not-applicable must never reject: identity still holds and acceptance stands.
+        identity, strong = second_line_evidence(filler)
+        self.assertEqual(identity, 'L898902C3740812')
+        self.assertTrue(strong)
+        self.assertEqual(parse_lines([A, filler])[0], EXPECTED)
+        self.assertTrue(parse_lines([A, filler])[-1])
+
+    def test_optional_data_check_is_not_applicable_when_digit_is_filler(self):
+        # All-filler field with a '<' check digit is legitimate filler, not a failure.
+        filler = B[:28] + '<' * 14 + '<'
+        filler = filler[:43] + checkdigit(filler[:10] + filler[13:20] + filler[21:43])
+        self.assertEqual(filler[42], '<')
+        self.assertEqual(optional_data_check(filler), OPTIONAL_DATA_NOT_APPLICABLE)
+
+    def test_corrupted_optional_data_check_is_failed_but_acceptance_is_unchanged(self):
+        # Keep the real alphanumeric optional data but break only its check digit.
+        wrong_digit = '0' if B[42] != '0' else '2'
+        corrupted = B[:42] + wrong_digit + B[43]
+        # Recompute the composite so the only defect is the optional-data digit.
+        corrupted = (corrupted[:43]
+                     + checkdigit(corrupted[:10] + corrupted[13:20] + corrupted[21:43]))
+        self.assertTrue(any(ch.isalnum() for ch in corrupted[28:42]))
+        self.assertEqual(optional_data_check(corrupted), OPTIONAL_DATA_FAILED)
+        # The failed optional-data state is observable yet does NOT flip acceptance:
+        # identity and strong match the baseline evidence for this line.
+        self.assertEqual(second_line_evidence(corrupted), second_line_evidence(B))
+        self.assertEqual(parse_lines([A, corrupted])[0], EXPECTED)
+        self.assertTrue(parse_lines([A, corrupted])[-1])
 
     def test_encoded_truncation_and_single_name_are_preserved(self):
         truncated = 'P<UTO' + 'A' * 21 + '<<' + 'B' * 16

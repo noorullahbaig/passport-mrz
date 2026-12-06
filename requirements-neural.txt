@@ -1,0 +1,3 @@
+-r requirements.txt
+mrzscanner-docsaid==1.0.4
+capybara-docsaid==0.12.0

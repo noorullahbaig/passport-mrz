@@ -1,0 +1,6 @@
+PyMuPDF>=1.24,<2
+numpy>=1.26,<3
+opencv-python>=4.10,<5
+pytesseract>=0.3.13,<1
+Pillow>=10,<13
+pillow-heif>=0.22,<2

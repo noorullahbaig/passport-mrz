@@ -3,13 +3,22 @@
 import argparse
 import json
 from pathlib import Path
+import sys
 from urllib.request import urlopen
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 from test_pipeline import A, B, EXPECTED, OTHER_A, OTHER_B, fixture, same_page
-from pipeline import Config, render
 import cv2
 import numpy as np
 import pymupdf as fitz
+
+
+def _render_dpi(page, dpi: int) -> np.ndarray:
+    pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csRGB, alpha=False)
+    return np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 3)
 
 
 AEC_PDF = ('https://aec.gov.au/about_aec/cea-notices/files/2021/'
@@ -85,7 +94,7 @@ def printed_zone(y, size=15, page=2, name=EXPECTED):
 
 def perspective_case():
     with fitz.open(stream=fixture(), filetype='pdf') as source:
-        pixels = render(source[1], 144, Config())
+        pixels = _render_dpi(source[1], 144)
     h, w = pixels.shape[:2]
     bounds = np.float32([[0, 0], [w, 0], [w, h], [0, h]])
     warp = cv2.getPerspectiveTransform(bounds, np.float32([[24, 62], [w-50, 26],
@@ -152,7 +161,7 @@ def ordinary_scans(directory, synthetic_only):
                    'zones': [zone(page_no, annotation['quad'], annotation['name'])]}
 
     with fitz.open(stream=fixture(), filetype='pdf') as source:
-        rgb = render(source[1], 300, Config())
+        rgb = _render_dpi(source[1], 300)
     raster = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     yield from scan_cases('generated', raster, printed_zone(500),
                           [(1, 1), (1, 4), (2, 4), (3, 4)], (595, 842))

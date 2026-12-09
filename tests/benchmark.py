@@ -1,235 +1,278 @@
-"""Run one MRZ pipeline configuration against local, labelled evaluation PDFs."""
+"""Run the production FastMRZ + OCR-B pipeline against a local evaluation manifest.
+
+Outputs strictly anonymous metrics (by case ID only); never prints names, MRZ text, or image data.
+"""
 
 import argparse
+import base64
 from collections import Counter
-import importlib.util
 import json
+import os
 from pathlib import Path
 import resource
 import sys
 import time
-from unittest.mock import patch
 
 import cv2
 import numpy as np
-import pymupdf as fitz
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import pipeline
+from fast_mrz import FastReader
 
 
-def load_pipeline(path):
-    spec = importlib.util.spec_from_file_location('evaluated_pipeline', path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-def padded_polygon(pipeline, quad):
-    quad = pipeline.ordered_quad(quad)
-    sides = np.linalg.norm(np.roll(quad, -1, axis=0) - quad, axis=1)
-    width, height = max(sides[::2]), max(sides[1::2])
-    if height < 4 or not 2.5 <= width / height <= 40:
+def decode_data_url_png(data_url: str) -> np.ndarray | None:
+    if not data_url or not data_url.startswith('data:image/png;base64,'):
         return None
-    xpad, ypad = max(6, int(width * .025)), max(5, int(height * .18))
-    target = np.float32([[xpad, ypad], [xpad + width, ypad],
-                        [xpad + width, ypad + height], [xpad, ypad + height]])
-    output_width, output_height = int(width) + 2 * xpad, int(height) + 2 * ypad
-    corners = np.float32([[0, 0], [output_width, 0], [output_width, output_height],
-                         [0, output_height]])
-    return cv2.perspectiveTransform(corners[None], cv2.getPerspectiveTransform(target, quad))[0]
+    raw = base64.b64decode(data_url.split(',', 1)[1])
+    arr = np.frombuffer(raw, np.uint8)
+    bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if bgr is None:
+        return None
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
 
-def contains_characters(pipeline, candidate, truth):
-    polygon = padded_polygon(pipeline, candidate)
-    return polygon is not None and all(
-        cv2.pointPolygonTest(polygon, tuple(point), False) >= 0 for point in truth
+
+def _line_count(rgb: np.ndarray) -> int:
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    projection = (binary > 0).mean(axis=1)
+    active = projection > max(0.025, projection.max() * 0.18)
+    transitions = np.diff(np.r_[False, active, False].astype(int))
+    starts = np.flatnonzero(transitions == 1)
+    ends = np.flatnonzero(transitions == -1)
+    return int(np.count_nonzero(ends - starts >= max(2, gray.shape[0] * 0.09)))
+
+
+def inspect_returned_crop(data_url: str, ocrb_dir: str | Path) -> dict:
+    """Programmatically verify whether a returned MRZ crop is upright and complete (no PII output)."""
+    rgb = decode_data_url_png(data_url)
+    if rgb is None:
+        return {'present': False, 'two_lines': False, 'upright_0deg': False, 'complete_44chars': False}
+    h, w = rgb.shape[:2]
+    rows = _line_count(rgb)
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    scale = max(1.0, min(3.0, 120.0 / max(1, h)))
+    base = gray if scale == 1.0 else cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+
+    sigma = max(15.0, base.shape[0] * 0.15)
+    bg = cv2.GaussianBlur(base, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    bg_norm = np.clip(base.astype(np.float32) / np.maximum(bg.astype(np.float32), 1.0) * 225.0, 0, 255).astype(np.uint8)
+    clahe = cv2.createCLAHE(clipLimit=2, tileGridSize=(8, 8)).apply(base)
+    _, otsu = cv2.threshold(base, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    candidates = [
+        base,
+        cv2.resize(gray, None, fx=scale * 0.85, fy=scale * 0.85, interpolation=cv2.INTER_CUBIC),
+        bg_norm,
+        clahe,
+        otsu,
+        cv2.resize(gray, None, fx=scale * 0.70, fy=scale * 0.70, interpolation=cv2.INTER_CUBIC),
+    ]
+
+    upright_valid = False
+    full_length_lines = False
+    for img in candidates:
+        try:
+            txt = pipeline.ocr_text(img, time.monotonic() + 3.0, str(ocrb_dir), max_seconds=2.0)
+        except Exception:
+            continue
+        lines = pipeline.compact_lines(txt.splitlines())
+        pairs = list(pipeline.passport_pairs(lines))
+        if any(p[2] is not None for p in pairs):
+            upright_valid = True
+            for l1, l2 in zip(lines, lines[1:]):
+                if pipeline.read_name_line(l1) and pipeline.second_line_evidence(l2):
+                    if 43 <= len(l1) <= 45 and len(l2) == 44:
+                        full_length_lines = True
+            if full_length_lines:
+                break
+    return {
+        'present': True,
+        'crop_w': int(w),
+        'crop_h': int(h),
+        'detected_rows': rows,
+        'two_lines': rows == 2,
+        'upright_0deg': upright_valid,
+        'complete_44chars': bool(upright_valid and full_length_lines and rows >= 2),
+    }
+
+
+def warmup_models(fast: FastReader, ocrb_dir: str | Path):
+    """Warm up ONNX/DNN and Tesseract caches before measuring document latencies."""
+    import pymupdf as fitz
+    a = 'P<UTOERIKSSON<<ANNA<MARIA'.ljust(44, '<')
+    b = 'L898902C36UTO7408122F1204159ZE184226B<<<<<10'
+    with fitz.open() as doc:
+        p = doc.new_page(width=595, height=842)
+        p.insert_text((90, 500), a, fontname='cour', fontsize=15)
+        p.insert_text((90, 518), b, fontname='cour', fontsize=15)
+        pix = p.get_pixmap(dpi=220).tobytes('png')
+    with fitz.open() as raster_doc:
+        rp = raster_doc.new_page(width=595, height=842)
+        rp.insert_image(rp.rect, stream=pix)
+        sample = raster_doc.tobytes()
+    cfg = pipeline.Config(ocrb_dir=str(ocrb_dir), max_seconds=10)
+    try:
+        pipeline.extract(sample, fast, cfg)
+    except Exception:
+        pass
+
+
+def evaluate(manifest_path: Path, ocrb_dir: Path, *, max_seconds: int | None = None, repeats: int = 1, save_private_outputs: Path | None = None):
+    cfg = pipeline.Config(
+        ocrb_dir=str(ocrb_dir),
+        **({'max_seconds': max_seconds} if max_seconds is not None else {}),
     )
+    t_init0 = time.perf_counter()
+    fast = FastReader()
+    init_sec = time.perf_counter() - t_init0
 
-def localise(pipeline, candidates, zones, page_size):
-    truth = [np.float32(zone['quad']) for zone in zones]
-    overlaps = [[pipeline.iou(candidate.quad, quad) for candidate in candidates] for quad in truth]
-    best_iou = [max(row, default=0) for row in overlaps]
-    false_candidates = sum(
-        all(row[index] < .5 for row in overlaps) for index in range(len(candidates))
-    )
-    contained = 0
-    for quad, row in zip(truth, overlaps):
-        pixels = quad * page_size
-        contained += any(
-            overlap >= .5 and contains_characters(pipeline, candidate.quad * page_size, pixels)
-            for candidate, overlap in zip(candidates, row)
-        )
-    return best_iou, contained, false_candidates
+    t_warm0 = time.perf_counter()
+    warmup_models(fast, ocrb_dir)
+    warmup_sec = time.perf_counter() - t_warm0
 
-
-def evaluate(pipeline, manifest_path, neural, full_page_only, ocrb_dir=None, fast=None, quick=False):
-    ocr_options = {'ocrb_dir': str(ocrb_dir)} if ocrb_dir else {}
-    profile = {'max_seconds': 45, 'max_ocr_crops': 32} if fast else {}
-    if quick:
-        profile['max_seconds'] = 3
-    config = pipeline.Config(**ocr_options, **profile)
-    detector = pipeline.NeuralDetector()
-    if neural and detector.model is None:
-        raise SystemExit(detector.status)
-    original_detect = pipeline.detect_page
-    original_warp = pipeline.warp
-    original_read_crop = pipeline.read_crop
-    original_png = pipeline.png
     totals = Counter()
     case_results = []
     elapsed = []
-    all_ious = []
+    private_outputs = {}
 
-    for case in json.loads(manifest_path.read_text()):
-        data = (manifest_path.parent / case['pdf']).read_bytes()
-        zones_by_page = {}
-        for zone in case.get('zones', []):
-            zones_by_page.setdefault(zone['page'] - 1, []).append(zone)
-        stats = Counter(expected_pages=len(zones_by_page), expected_regions=len(case.get('zones', [])))
-        maximum_ious = []
-        page_sizes = {}
-        detected_pages = {}
-        reading_quads = {}
-        output_zone = None
-        last_crop_quad = None
-        original_fast_read = fast.read if fast else None
+    manifest_cases = json.loads(manifest_path.read_text())
+    for case in manifest_cases:
+        rel_file = case.get('file') or case['pdf']
+        data = (manifest_path.parent / rel_file).read_bytes()
 
-        def fast_read(*args):
-            reading = original_fast_read(*args)
-            stats['fast_success'] += reading is not None
-            return reading
+        run_durations = []
+        final_result = None
+        for rep in range(max(1, repeats)):
+            t0 = time.perf_counter()
+            try:
+                res = pipeline.extract(data, fast, cfg)
+            except pipeline.InputError as exc:
+                res = {'status': 'input_error', 'reason': 'input_error', 'name': None, 'image': None, 'message': str(exc)}
+            except pipeline.ProcessingError as exc:
+                res = {'status': 'processing_error', 'reason': 'processing_error', 'name': None, 'image': None, 'message': str(exc)}
+            run_durations.append(time.perf_counter() - t0)
+            if rep == 0:
+                final_result = res
 
-        def detect(image, page, adapter, cfg, deadline):
-            options = {'include_recovery': False} if full_page_only else {}
-            candidates = original_detect(image, page, adapter, cfg, deadline, **options)
-            detected_pages[page] = candidates
-            return candidates
+        med_sec = float(np.median(run_durations))
+        elapsed.append(med_sec)
 
-        def warp(image, quad, pad=True):
-            nonlocal last_crop_quad
-            crop = original_warp(image, quad, pad)
-            if pad:
-                last_crop_quad = quad.copy()
-            return crop
-
-        def read_crop(crop, page, deadline, signals=None, **options):
-            read = original_read_crop(crop, page, deadline, signals, **options)
-            if read is not None:
-                reading_quads[id(read.crop)] = page, last_crop_quad
-            return read
-
-        def png(image):
-            nonlocal output_zone
-            output_zone = reading_quads.get(id(image))
-            return original_png(image)
-
-        if zones_by_page:
-            with fitz.open(stream=data, filetype='pdf') as doc:
-                for page_index in zones_by_page:
-                    height, width = pipeline.render(doc[page_index], config.crop_dpi, config).shape[:2]
-                    page_sizes[page_index] = np.float32([width, height])
-
-        start = time.monotonic()
-        try:
-            with patch.multiple(pipeline, detect_page=detect, warp=warp, read_crop=read_crop, png=png):
-                options = {'fast': fast, 'quick': quick} if fast else {}
-                if fast:
-                    with patch.object(fast, 'read', fast_read):
-                        result = pipeline.extract(data, detector, config, **options)
-                else:
-                    result = pipeline.extract(data, detector, config)
-        except pipeline.InputError:
-            result = {'status': 'input_error'}
-        except pipeline.ProcessingError:
-            result = {'status': 'processing_error'}
-        elapsed.append(time.monotonic() - start)
-
-        for page, candidates in detected_pages.items():
-            zones = zones_by_page.get(page, [])
-            if zones:
-                ious, contained, false = localise(pipeline, candidates, zones, page_sizes[page])
-                maximum_ious.extend(ious)
-                stats['page_hits'] += any(overlap >= .5 for overlap in ious)
-                stats['region_hits'] += sum(overlap >= .5 for overlap in ious)
-                stats['candidate_character_containment'] += contained
-                stats['false_candidates'] += false
-            else:
-                stats['false_candidates'] += len(candidates)
-
+        status = final_result['status']
+        reason = final_result.get('reason')
+        is_verified = bool(case.get('verified', False))
         expected_name = case.get('name')
-        status = result['status']
-        exact = status == 'ok' and expected_name is not None and result.get('name') == expected_name
-        stats['exact_successes'] += exact
-        stats['incorrect_successes'] += status == 'ok' and not exact
-        stats['eligible_pdfs'] += expected_name is not None
-        stats[f'pdf_{status}'] += 1
-        if status == 'ok' and output_zone:
-            stats['measured_output_crops'] += 1
-            page, quad = output_zone
-            if page in page_sizes:
-                stats['output_character_containment'] += any(
-                    contains_characters(pipeline, quad, np.float32(zone['quad']) * page_sizes[page])
-                    for zone in zones_by_page[page]
-                )
+        expected_page = case.get('expected_page')
+        expected_outcome = case.get('expected_outcome')
 
-        if zones_by_page:
-            with fitz.open(stream=data, filetype='pdf') as doc:
-                for page_index, zones in zones_by_page.items():
-                    crop_image = pipeline.render(doc[page_index], config.crop_dpi, config)
-                    for zone in zones:
-                        if 'name' not in zone:
-                            continue
-                        stats['labelled_crops'] += 1
-                        crop = pipeline.warp(crop_image, np.float32(zone['quad']) * page_sizes[page_index])
-                        try:
-                            read = pipeline.read_crop(crop, page_index, time.monotonic() + 30, **ocr_options)
-                        except pipeline.ProcessingError:
-                            stats['crop_processing_errors'] += 1
-                            continue
-                        stats['crop_exact'] += read is not None and read.name == zone['name']
-                        stats['crop_incorrect'] += read is not None and read.name != zone['name']
-                        stats['crop_no_read'] += read is None
-        totals.update(stats)
-        all_ious.extend(maximum_ious)
-        case_results.append({'id': case['id'], 'status': status, 'reason': result.get('reason'),
-                             'exact': exact, 'seconds': round(elapsed[-1], 3), **stats})
+        totals['documents'] += 1
+        totals[f'doc_{status}'] += 1
+        if reason:
+            totals[f'reason_{reason}'] += 1
+
+        if is_verified:
+            totals['verified_cases'] += 1
+            if expected_name is not None:
+                totals['verified_eligible_passports'] += 1
+                exact = status == 'ok' and final_result.get('name') == expected_name
+                totals['verified_exact_names'] += int(exact)
+                totals['incorrect_accepted_names'] += int(status == 'ok' and not exact)
+                if expected_page is not None and status == 'ok':
+                    totals['correct_source_pages'] += int(final_result.get('page', 1) == expected_page)
+            else:
+                exact = status == (expected_outcome or status)
+                totals['verified_non_passports'] += 1
+                totals['verified_non_passports_rejected'] += int(status != 'ok')
+                totals['incorrect_accepted_names'] += int(status == 'ok')
+        else:
+            exact = None
+            totals['unverified_cases'] += 1
+
+        crop_quality = None
+        if status == 'ok' and final_result.get('image'):
+            crop_quality = inspect_returned_crop(final_result['image'], ocrb_dir)
+            totals['returned_ok_crops'] += 1
+            totals['complete_upright_crops'] += int(crop_quality['complete_44chars'])
+            totals['upright_crops'] += int(crop_quality['upright_0deg'])
+
+        if save_private_outputs is not None:
+            private_outputs[case['id']] = {
+                'status': status,
+                'reason': reason,
+                'name': final_result.get('name'),
+                'page': final_result.get('page', 1 if status == 'ok' else None),
+            }
+
+        case_results.append({
+            'id': case['id'],
+            'status': status,
+            'reason': reason,
+            'returned_page': final_result.get('page'),
+            'verified': is_verified,
+            'exact': exact,
+            'seconds': round(med_sec, 4),
+            'crop_quality': crop_quality,
+        })
+
+    if save_private_outputs is not None:
+        save_private_outputs.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(save_private_outputs.parent, 0o700)
+        save_private_outputs.write_text(json.dumps(private_outputs, indent=2))
+        os.chmod(save_private_outputs, 0o600)
 
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     peak_mib = peak / (1024 ** 2 if sys.platform == 'darwin' else 1024)
+
     return {
-        'documents': len(case_results), 'detector': detector.status,
-        'ocr': 'OCR-B' if ocrb_dir else 'Tesseract English', 'totals': totals,
-        'localisation_scope': 'fallback search only' if fast else 'all searched pages',
-        'mean_best_polygon_iou': round(float(np.mean(all_ious)), 3) if all_ious else None,
-        'median_seconds': round(float(np.median(elapsed)), 3),
-        'p95_seconds': round(float(np.percentile(elapsed, 95)), 3),
-        'peak_python_rss_mib': round(peak_mib, 1), 'cases': case_results,
+        'documents': len(case_results),
+        'engine': 'FastMRZ + OCR-B',
+        'limits': {
+            'discovery_long_side_px': cfg.discovery_long_side,
+            'crop_dpi': cfg.crop_dpi,
+            'max_pages': cfg.max_pages,
+            'max_bytes': cfg.max_bytes,
+            'max_pixels': cfg.max_pixels,
+            'max_image_pixels': cfg.max_image_pixels,
+            'max_seconds': cfg.max_seconds,
+        },
+        'initialization': {
+            'fast_reader_init_seconds': round(init_sec, 4),
+            'warmup_seconds': round(warmup_sec, 4),
+        },
+        'repeats': repeats,
+        'totals': dict(totals),
+        'median_seconds': round(float(np.median(elapsed)), 4) if elapsed else 0.0,
+        'p95_seconds': round(float(np.percentile(elapsed, 95)), 4) if elapsed else 0.0,
+        'max_seconds_observed': round(float(max(elapsed)), 4) if elapsed else 0.0,
+        'total_wall_seconds': round(float(sum(elapsed)), 4),
+        'peak_python_rss_mib': round(peak_mib, 1),
+        'cases': case_results,
     }
 
 
 def main():
-    import os
-
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('manifest', type=Path)
-    parser.add_argument('--pipeline', type=Path, default=Path(__file__).resolve().parents[1] / 'pipeline.py')
-    parser.add_argument('--neural', action='store_true')
-    parser.add_argument('--full-page-only', action='store_true')
-    parser.add_argument('--ocrb-dir', type=Path)
-    parser.add_argument('--fast', action='store_true')
-    parser.add_argument('--quick', action='store_true')
+    parser.add_argument('--ocrb-dir', type=Path, required=True)
+    parser.add_argument('--max-seconds', type=int, default=None)
+    parser.add_argument('--repeats', type=int, default=1)
+    parser.add_argument('--output-json', type=Path, default=None)
+    parser.add_argument('--save-private-outputs', type=Path, default=None)
     args = parser.parse_args()
-    os.environ['MRZ_NEURAL'] = '1' if args.neural else '0'
-    fast = None
-    if args.quick and not args.fast:
-        parser.error('--quick requires --fast')
-    if args.fast:
-        if not args.ocrb_dir:
-            parser.error('--fast requires --ocrb-dir')
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-        from fast_mrz import FastReader
-        fast = FastReader()
-    print(json.dumps(evaluate(load_pipeline(args.pipeline), args.manifest, args.neural,
-                              args.full_page_only, args.ocrb_dir, fast, args.quick),
-                     indent=2))
+
+    report = evaluate(
+        args.manifest, args.ocrb_dir,
+        max_seconds=args.max_seconds,
+        repeats=args.repeats,
+        save_private_outputs=args.save_private_outputs,
+    )
+    rendered = json.dumps(report, indent=2)
+    if args.output_json is not None:
+        args.output_json.parent.mkdir(parents=True, exist_ok=True)
+        args.output_json.write_text(rendered)
+    print(rendered)
 
 
 if __name__ == '__main__':

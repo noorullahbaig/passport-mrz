@@ -3,7 +3,6 @@ from http.client import HTTPConnection
 import json
 from socket import create_connection
 from threading import Event, Thread
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -13,7 +12,7 @@ import app
 class ServerTests(unittest.TestCase):
     def setUp(self):
         self.server = app.ReaderServer(('127.0.0.1', 0))
-        self.server.neural = SimpleNamespace(status='Test detector')
+        self.server.fast = object()
         self.addCleanup(self.server.server_close)
         thread = Thread(target=self.server.serve_forever, daemon=True)
         thread.start()
@@ -27,12 +26,14 @@ class ServerTests(unittest.TestCase):
         with self.connection() as client:
             client.request('GET', '/api/status', headers={'Host': '127.0.0.1:8765'})
             with client.getresponse() as response:
-                return response.status
+                return response.status, json.load(response)
 
     def test_status_responds_while_a_connection_waits_for_headers(self):
         with create_connection(self.server.server_address, timeout=3) as slow:
             slow.sendall(b'GET /api/status HTTP/1.1\r\nHost: ')
-            self.assertEqual(self.status(), 200)
+            code, payload = self.status()
+            self.assertEqual(code, 200)
+            self.assertEqual(payload['engine'], 'FastMRZ + OCR-B')
 
     def test_status_and_second_upload_respond_while_extraction_runs(self):
         started = Event()
@@ -49,7 +50,7 @@ class ServerTests(unittest.TestCase):
             first.request('POST', '/api/extract', b'an upload', headers)
             try:
                 self.assertTrue(started.wait(3))
-                self.assertEqual(self.status(), 200)
+                self.assertEqual(self.status()[0], 200)
                 with self.connection() as second:
                     second.request('POST', '/api/extract', b'another upload', headers)
                     with second.getresponse() as response:
@@ -60,20 +61,12 @@ class ServerTests(unittest.TestCase):
             with first.getresponse() as response:
                 self.assertEqual(response.status, 200)
 
-    def test_deeper_search_starts_with_the_fast_reader(self):
-        self.server.fast = object()
+    def test_deep_endpoint_is_removed(self):
         headers = {'Host': '127.0.0.1:8765', 'Content-Type': 'application/pdf'}
-        with patch.object(app, 'extract', return_value={'status': 'review'}) as extract:
-            for path in ('/api/extract', '/api/extract/deep'):
-                with self.connection() as client:
-                    client.request('POST', path, b'a test upload', headers)
-                    with client.getresponse() as response:
-                        self.assertEqual(response.status, 200)
-            ordinary, deep = extract.call_args_list
-            self.assertTrue(ordinary.kwargs['quick'])
-            self.assertLessEqual(ordinary.args[2].max_seconds, 3)
-            self.assertFalse(deep.kwargs['quick'])
-            self.assertIs(deep.kwargs['fast'], self.server.fast)
+        with self.connection() as client:
+            client.request('POST', '/api/extract/deep', b'test', headers)
+            with client.getresponse() as response:
+                self.assertEqual(response.status, 404)
 
     def test_upload_validation_distinguishes_input_errors(self):
         cases = (

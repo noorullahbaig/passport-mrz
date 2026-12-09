@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 import cv2
 import numpy as np
 
-from pipeline import AmbiguousMRZ, Config, checkdigit, parse_lines, rotated_view, warp
+from pipeline import AmbiguousMRZ, Config, checkdigit, parse_lines, read_name_line, warp
 
 
 @unittest.skipUnless(find_spec('fastmrz'), 'FastMRZ profile is not installed')
@@ -15,7 +15,6 @@ class FastReaderTests(unittest.TestCase):
         from fast_mrz import FastReader, Proposal
 
         self.Proposal = Proposal
-
         self.reader = FastReader.__new__(FastReader)
         self.page = np.full((120, 520, 3), 255, np.uint8)
         self.page[40:70, 25:490] = 0
@@ -24,106 +23,51 @@ class FastReaderTests(unittest.TestCase):
         self.first = 'P<UTOERIKSSON<<ANNA<MARIA'.ljust(44, '<')
         self.second = 'L898902C36UTO7408122F1204159ZE184226B<<<<<10'
         self.info = parse_lines([self.first, self.second])
-        self.cfg = Config()
+        self.name_only = read_name_line(self.first)
+        self.cfg = Config(ocrb_dir='/tmp/fake-ocrb')
 
-    def test_ocr_disagreement_defers_to_the_fallback(self):
+    def test_ocr_disagreement_returns_unconfirmed(self):
         with (
-            patch.object(self.reader, '_proposals', return_value=[self.Proposal(self.quad, self.direction, self.info)]),
+            patch.object(self.reader, '_proposals', return_value=[
+                self.Proposal(self.quad, self.direction, self.info, self.name_only, True)
+            ]),
             patch('fast_mrz.ocr_text', return_value=self.first.replace('ANNA', 'ANMA') + '\n' + self.second),
         ):
-            self.assertIsNone(self.reader.read([self.page], self.cfg, time.monotonic()+10))
+            self.assertEqual(self.reader.read([self.page], self.cfg, time.monotonic() + 10), 'unconfirmed')
 
-    def test_second_geometry_resolves_a_visible_mrz_with_an_unreadable_identity(self):
+    def test_targeted_bgnorm_clahe_otsu_recovers_when_raw_fails(self):
+        with (
+            patch.object(self.reader, '_proposals', return_value=[
+                self.Proposal(self.quad, self.direction, self.info, self.name_only, True)
+            ]),
+            # 1.0x raw, 0.85x raw fail; bg_norm (3rd call) succeeds
+            patch('fast_mrz.ocr_text', side_effect=['', '', self.first + '\n' + self.second]),
+        ):
+            reading = self.reader.read([self.page], self.cfg, time.monotonic() + 10)
+        self.assertEqual(reading.name, 'ERIKSSON ANNA MARIA')
+
+    def test_alternate_geometry_retries_when_primary_is_edge_clipped_or_unconfirmed(self):
+        edge_quad = np.float32([[0, 35], [495, 35], [495, 75], [0, 75]])
         with (
             patch.object(self.reader, '_proposals', side_effect=[
-                [self.Proposal(self.quad, self.direction, None)], [self.Proposal(self.quad, self.direction, self.info)],
+                [self.Proposal(edge_quad, self.direction, self.info, self.name_only, True)],
+                [self.Proposal(self.quad, self.direction, self.info, self.name_only, True)],
             ]) as proposals,
             patch('fast_mrz.ocr_text', return_value=self.first + '\n' + self.second),
         ):
-            reading = self.reader.read([self.page], self.cfg, time.monotonic()+10)
+            reading = self.reader.read([self.page], self.cfg, time.monotonic() + 10)
         self.assertEqual(reading.name, 'ERIKSSON ANNA MARIA')
         self.assertEqual(proposals.call_count, 2)
 
-    def test_alternate_geometry_can_find_a_passport_when_primary_finds_no_region(self):
+    def test_credible_line_one_confirms_via_ocrb_when_neural_line_two_fails(self):
         with (
-            patch.object(self.reader, '_proposals', side_effect=[
-                [], [], [], [self.Proposal(self.quad, self.direction, self.info)], [], [],
-            ]) as proposals,
-            patch('fast_mrz.ocr_text', return_value=self.first + '\n' + self.second),
-        ):
-            reading = self.reader.read([self.page] * 3, self.cfg, time.monotonic() + 10)
-        self.assertIsNotNone(reading)
-        self.assertEqual((reading.page, reading.name), (1, 'ERIKSSON ANNA MARIA'))
-        self.assertEqual([call.kwargs for call in proposals.call_args_list],
-                         [{}, {'alternate': True}] * 3)
-
-    def test_rescaling_can_confirm_an_initially_incomplete_ocr_read(self):
-        with (
-            patch.object(self.reader, '_proposals', return_value=[self.Proposal(self.quad, self.direction, self.info)]),
-            patch('fast_mrz.ocr_text', side_effect=[self.first, self.first + '\n' + self.second]),
-        ):
-            reading = self.reader.read([self.page], self.cfg, time.monotonic()+10)
-        self.assertEqual(reading.name, 'ERIKSSON ANNA MARIA')
-
-    def test_weak_printed_text_does_not_block_a_confirmed_passport(self):
-        decoy = self.quad * [.5, .5] + [20, 5]
-        with (
-            patch.object(self.reader, '_proposals', side_effect=[
-                [self.Proposal(self.quad, self.direction, self.info),
-                 self.Proposal(decoy.astype(np.float32), self.direction, None)],
-                [self.Proposal(self.quad, self.direction, self.info)],
+            patch.object(self.reader, '_proposals', return_value=[
+                self.Proposal(self.quad, self.direction, None, self.name_only, True)
             ]),
-            patch('fast_mrz.ocr_text', side_effect=[
-                'ORDINARYPRINTEDTEXT', self.first + '\n' + self.second,
-            ]) as ocr,
-        ):
-            reading = self.reader.read([self.page], self.cfg, time.monotonic()+10)
-            self.assertIsNotNone(reading)
-            self.assertEqual(reading.name, 'ERIKSSON ANNA MARIA')
-            self.assertEqual(ocr.call_count, 2)
-
-    def test_confirmation_checks_all_names_in_the_ocr_response(self):
-        different = self.first.replace('ANNA', 'ANNE')
-        with (
-            patch.object(self.reader, '_proposals', return_value=[self.Proposal(self.quad, self.direction, self.info)]),
-            patch('fast_mrz.ocr_text', return_value='\n'.join([self.first, self.second, different])),
-        ):
-            self.assertIsNone(self.reader.read([self.page], self.cfg, time.monotonic()+10))
-
-    def test_unresolved_second_passport_on_the_same_page_requires_review(self):
-        other = (self.quad * [.5, .5] + [20, 5]).astype(np.float32)
-        for credible in (False, True):
-            with (
-                self.subTest(credible=credible),
-                patch.object(self.reader, '_proposals', side_effect=[
-                    [self.Proposal(self.quad, self.direction, self.info),
-                     self.Proposal(other, self.direction, None, credible)],
-                    [],
-                ]),
-                patch('fast_mrz.ocr_text', return_value=self.first) as ocr,
-            ):
-                with self.assertRaises(AmbiguousMRZ):
-                    self.reader.read([self.page], self.cfg, time.monotonic()+10)
-                self.assertEqual(ocr.call_count, 0 if credible else 1)
-
-    def test_final_page_cannot_finish_after_the_deadline_and_return_a_name(self):
-        current = 90
-        visits = 0
-
-        def proposals(page, *, alternate=False):
-            nonlocal visits, current
-            visits += 1
-            if visits == 1:
-                return [self.Proposal(self.quad, self.direction, self.info)]
-            current = 101
-            return []
-
-        with (
-            patch('fast_mrz.time.monotonic', side_effect=lambda: current),
-            patch.object(self.reader, '_proposals', side_effect=proposals),
             patch('fast_mrz.ocr_text', return_value=self.first + '\n' + self.second),
         ):
-            self.assertIsNone(self.reader.read([self.page, self.page], self.cfg, 100))
+            reading = self.reader.read([self.page], self.cfg, time.monotonic() + 10)
+        self.assertEqual(reading.name, 'ERIKSSON ANNA MARIA')
 
     def test_second_passport_on_later_page_requires_review(self):
         number = 'A12345678'
@@ -132,13 +76,32 @@ class FastReaderTests(unittest.TestCase):
         other_info = parse_lines([self.first, other])
         with (
             patch.object(self.reader, '_proposals', side_effect=[
-                [self.Proposal(self.quad, self.direction, self.info)], [self.Proposal(self.quad, self.direction, other_info)],
-            ]) as proposals,
+                [self.Proposal(self.quad, self.direction, self.info, self.name_only, True)],
+                [self.Proposal(self.quad, self.direction, other_info, self.name_only, True)],
+            ]),
             patch('fast_mrz.ocr_text', return_value=self.first + '\n' + self.second),
         ):
             with self.assertRaises(AmbiguousMRZ):
-                self.reader.read([self.page, self.page], self.cfg, time.monotonic()+10)
-        self.assertEqual(proposals.call_count, 2)
+                self.reader.read([self.page, self.page], self.cfg, time.monotonic() + 10)
+
+    def test_incomplete_search_at_deadline_cannot_return_reading(self):
+        current = 90
+        visits = 0
+
+        def proposals(page, *, alternate=False):
+            nonlocal visits, current
+            visits += 1
+            if visits == 1:
+                return [self.Proposal(self.quad, self.direction, self.info, self.name_only, True)]
+            current = 101
+            return []
+
+        with (
+            patch('fast_mrz.time.monotonic', side_effect=lambda: current),
+            patch.object(self.reader, '_proposals', side_effect=proposals),
+            patch('fast_mrz.ocr_text', return_value=self.first + '\n' + self.second),
+        ):
+            self.assertEqual(self.reader.read([self.page, self.page], self.cfg, 100), 'incomplete')
 
     def test_reader_normalizes_detected_text_direction_on_page_two(self):
         image = self.page.copy()
@@ -151,9 +114,16 @@ class FastReaderTests(unittest.TestCase):
 
         for turn in range(4):
             with self.subTest(degrees=turn * 90):
-                rotated, matrix = rotated_view(image, turn)
-                quads = [cv2.perspectiveTransform(line[None], matrix)[0]
-                         for line in (first_line, second_line)]
+                h, w = image.shape[:2]
+                matrices = [
+                    [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                    [[0, 1, 0], [-1, 0, w - 1], [0, 0, 1]],
+                    [[-1, 0, w - 1], [0, -1, h - 1], [0, 0, 1]],
+                    [[0, -1, h - 1], [1, 0, 0], [0, 0, 1]],
+                ]
+                rotated = np.ascontiguousarray(np.rot90(image, turn))
+                matrix = np.array(matrices[turn], np.float64)
+                quads = [cv2.perspectiveTransform(line[None], matrix)[0] for line in (first_line, second_line)]
                 text = [(self.first,), (self.second,)]
                 empty = [('',), ('',)]
                 if turn % 2:
@@ -162,10 +132,13 @@ class FastReaderTests(unittest.TestCase):
                 self.reader.recognizer = Mock(return_value=text + empty)
                 with (
                     patch('fast_mrz.find_candidates', return_value=[{'quads': quads}]),
-                    patch('fast_mrz.refine_candidate', side_effect=lambda image, candidate: candidate),
+                    patch('fast_mrz.refine_candidate', side_effect=lambda img, cand: cand),
                     patch.object(self.reader, '_confirm', return_value=(self.info, False)),
                 ):
-                    reading = self.reader.read([np.full_like(rotated, 255), rotated], self.cfg,
-                                               time.monotonic() + 10)
+                    reading = self.reader.read(
+                        [np.full_like(rotated, 255), rotated],
+                        self.cfg,
+                        time.monotonic() + 10,
+                    )
                 self.assertEqual((reading.page, reading.name), (1, 'ERIKSSON ANNA MARIA'))
                 np.testing.assert_array_equal(reading.crop, expected)

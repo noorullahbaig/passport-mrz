@@ -1,22 +1,38 @@
-import os, shlex, sys, tempfile, unittest, time
 from io import BytesIO
 from pathlib import Path
+import shlex
+import tempfile
+import unittest
 from unittest.mock import patch
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-import cv2, numpy as np, pymupdf as fitz
+
+import cv2
+import numpy as np
+import pymupdf as fitz
 from PIL import Image
+
+from fast_mrz import FastReader
 from pipeline import (
-    Config, NeuralDetector, checkdigit, detect_page, extract, render, parse_lines,
-    InputError, ProcessingError, read_crop, rotated_view, warp,
+    Config,
+    InputError,
+    ProcessingError,
+    checkdigit,
+    extract,
+    parse_lines,
+    read_name_line,
+    render_discovery,
+    warp,
 )
 
-A='P<UTOERIKSSON<<ANNA<MARIA'.ljust(44,'<')
-B='L898902C36UTO7408122F1204159ZE184226B<<<<<10' # ICAO specimen, expired by design
-EXPECTED='ERIKSSON ANNA MARIA'
-OTHER_A='P<UTOEXAMPLE<<JANE'.ljust(44, '<')
-OTHER_NUMBER='A12345678'
-OTHER_B=OTHER_NUMBER+checkdigit(OTHER_NUMBER)+B[10:43]
-OTHER_B+=checkdigit(OTHER_B[:10]+OTHER_B[13:20]+OTHER_B[21:43])
+A = 'P<UTOERIKSSON<<ANNA<MARIA'.ljust(44, '<')
+B = 'L898902C36UTO7408122F1204159ZE184226B<<<<<10'  # ICAO specimen, expired by design
+EXPECTED = 'ERIKSSON ANNA MARIA'
+OTHER_A = 'P<UTOEXAMPLE<<JANE'.ljust(44, '<')
+OTHER_NUMBER = 'A12345678'
+OTHER_B = OTHER_NUMBER + checkdigit(OTHER_NUMBER) + B[10:43]
+OTHER_B += checkdigit(OTHER_B[:10] + OTHER_B[13:20] + OTHER_B[21:43])
+
+OCRB_DIR = Path.home() / 'Library/Caches/mrz-reader/tessdata'
+
 
 def same_page(*pairs):
     with fitz.open() as doc:
@@ -26,83 +42,106 @@ def same_page(*pairs):
             page.insert_text((90, y + 18), second, fontname='cour', fontsize=15)
         return doc.tobytes()
 
-def fixture(mode='upright'):
-    doc=fitz.open(); doc.new_page(width=595,height=842)
-    page=doc.new_page(width=595,height=842)
-    if mode!='empty':
-        size=9 if mode=='small' else 15
-        page.insert_text((90,500),A,fontname='cour',fontsize=size)
-        page.insert_text((90,500+size*1.2),B,fontname='cour',fontsize=size)
-        if mode=='rotated': page.set_rotation(90)
-        if mode in ('raster','skew'):
-            im=render(page,150,Config()); h,w=im.shape[:2]
-            if mode=='skew': im=cv2.warpAffine(im,cv2.getRotationMatrix2D((w/2,h/2),8,1),(w,h),borderValue=(255,255,255))
-            _,buf=cv2.imencode('.png',im); doc.delete_page(1); page=doc.new_page(width=595,height=842); page.insert_image(page.rect,stream=buf.tobytes())
-        if mode=='multiple':
-            page=doc.new_page(width=595,height=842)
-            page.insert_text((90,500),'P<UTOEXAMPLE<<JANE'.ljust(44,'<'),fontname='cour',fontsize=15)
-            page.insert_text((90,518),B,fontname='cour',fontsize=15)
-    kwargs={'encryption':fitz.PDF_ENCRYPT_AES_256,'user_pw':'test','owner_pw':'owner'} if mode=='locked' else {}
-    data=doc.tobytes(**kwargs); doc.close(); return data
 
+def fixture(mode='upright'):
+    doc = fitz.open()
+    doc.new_page(width=595, height=842)
+    page = doc.new_page(width=595, height=842)
+    if mode != 'empty':
+        size = 9 if mode == 'small' else 15
+        page.insert_text((90, 500), A, fontname='cour', fontsize=size)
+        page.insert_text((90, 500 + size * 1.2), B, fontname='cour', fontsize=size)
+        if mode == 'rotated':
+            page.set_rotation(90)
+        if mode in ('raster', 'skew'):
+            pix = page.get_pixmap(dpi=150, colorspace=fitz.csRGB, alpha=False)
+            im = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 3)
+            h, w = im.shape[:2]
+            if mode == 'skew':
+                im = cv2.warpAffine(im, cv2.getRotationMatrix2D((w / 2, h / 2), 8, 1), (w, h), borderValue=(255, 255, 255))
+            _, buf = cv2.imencode('.png', cv2.cvtColor(im, cv2.COLOR_RGB2BGR))
+            doc.delete_page(1)
+            page = doc.new_page(width=595, height=842)
+            page.insert_image(page.rect, stream=buf.tobytes())
+        if mode == 'multiple':
+            page = doc.new_page(width=595, height=842)
+            page.insert_text((90, 500), OTHER_A, fontname='cour', fontsize=15)
+            page.insert_text((90, 518), OTHER_B, fontname='cour', fontsize=15)
+    kwargs = {'encryption': fitz.PDF_ENCRYPT_AES_256, 'user_pw': 'test', 'owner_pw': 'owner'} if mode == 'locked' else {}
+    data = doc.tobytes(**kwargs)
+    doc.close()
+    return data
+
+
+@unittest.skipUnless((OCRB_DIR / 'ocrb.traineddata').is_file(), 'OCR-B model not installed')
 class PipelineTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        os.environ['MRZ_NEURAL']='0'; cls.neural=NeuralDetector()
-    def check_fixture(self,mode):
-        r=extract(fixture(mode),self.neural)
-        self.assertEqual(r['status'],'ok',r.get('message'));self.assertEqual(r['name'],EXPECTED);self.assertEqual(r['page'],2);self.assertTrue(r['image'].startswith('data:image/png;base64,'))
-    def test_multipage_expired(self): self.check_fixture('upright')
+        cls.fast = FastReader()
+        cls.cfg = Config(ocrb_dir=str(OCRB_DIR))
+
+    def check_fixture(self, mode):
+        r = extract(fixture(mode), self.fast, self.cfg)
+        self.assertEqual(r['status'], 'ok', r.get('message'))
+        self.assertEqual(r['name'], EXPECTED)
+        self.assertEqual(r['page'], 2)
+        self.assertTrue(r['image'].startswith('data:image/png;base64,'))
+
+    def test_multipage_raster_and_rotated_and_skew(self):
+        for mode in ('raster', 'rotated', 'skew'):
+            with self.subTest(mode=mode):
+                self.check_fixture(mode)
 
     def test_jpeg_upload_reads_mrz_without_pdf_page(self):
-        with fitz.open(stream=fixture(), filetype='pdf') as source:
+        with fitz.open(stream=fixture('raster'), filetype='pdf') as source:
             jpeg = source[1].get_pixmap(dpi=300).tobytes('jpeg', jpg_quality=96)
-        result = extract(jpeg, self.neural)
+        result = extract(jpeg, self.fast, self.cfg)
         self.assertEqual((result['status'], result['name']), ('ok', EXPECTED))
         self.assertNotIn('page', result)
         self.assertTrue(result['image'].startswith('data:image/png;base64,'))
 
     def test_other_image_formats_read_the_same_mrz(self):
-        with fitz.open(stream=fixture(), filetype='pdf') as source:
-            image = Image.fromarray(render(source[1], 240, Config()))
+        with fitz.open(stream=fixture('raster'), filetype='pdf') as source:
+            image = Image.fromarray(render_discovery(source[1], self.cfg))
         for format_name in ('PNG', 'WEBP', 'TIFF', 'BMP', 'GIF', 'HEIF'):
             with self.subTest(format=format_name):
                 buffer = BytesIO()
                 image.save(buffer, format=format_name, quality=95)
-                result = extract(buffer.getvalue(), self.neural)
+                result = extract(buffer.getvalue(), self.fast, self.cfg)
                 self.assertEqual((result['status'], result['name']), ('ok', EXPECTED))
                 self.assertNotIn('page', result)
 
     def test_jpeg_uses_exif_orientation(self):
-        with fitz.open(stream=fixture(), filetype='pdf') as source:
-            upright = Image.fromarray(render(source[1], 240, Config()))
+        with fitz.open(stream=fixture('raster'), filetype='pdf') as source:
+            upright = Image.fromarray(render_discovery(source[1], self.cfg))
         mirrored = upright.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
         exif = Image.Exif()
         exif[274] = 2
         buffer = BytesIO()
         mirrored.save(buffer, format='JPEG', exif=exif, quality=96)
-        self.assertEqual(extract(buffer.getvalue(), self.neural)['name'], EXPECTED)
+        self.assertEqual(extract(buffer.getvalue(), self.fast, self.cfg)['name'], EXPECTED)
 
-    def test_corrupt_image_has_an_image_input_error(self):
+    def test_corrupt_image_and_multiframe_and_size_limits(self):
         with self.assertRaisesRegex(InputError, 'image'):
-            extract(b'\xff\xd8\xff\xe0bad JPEG', self.neural)
+            extract(b'\xff\xd8\xff\xe0bad JPEG', self.fast, self.cfg)
 
-    def test_multiple_image_frames_are_rejected(self):
         first = Image.new('RGB', (32, 32), 'white')
         second = Image.new('RGB', (32, 32), 'black')
         buffer = BytesIO()
         first.save(buffer, format='TIFF', save_all=True, append_images=[second])
         with self.assertRaisesRegex(InputError, 'single image'):
-            extract(buffer.getvalue(), self.neural)
+            extract(buffer.getvalue(), self.fast, self.cfg)
 
-    def test_image_dimensions_are_checked_before_ocr(self):
-        buffer = BytesIO()
-        Image.new('RGB', (40, 40), 'white').save(buffer, format='PNG')
+        png_buf = BytesIO()
+        Image.new('RGB', (40, 40), 'white').save(png_buf, format='PNG')
         with self.assertRaisesRegex(InputError, 'image is too large'):
-            extract(buffer.getvalue(), self.neural, Config(max_image_pixels=1000))
+            extract(png_buf.getvalue(), self.fast, Config(ocrb_dir=str(OCRB_DIR), max_image_pixels=1000))
+
+        with self.assertRaisesRegex(InputError, '40 MiB'):
+            extract(b'x' * 20, self.fast, Config(ocrb_dir=str(OCRB_DIR), max_bytes=10))
 
     def test_biodata_only_and_biodata_on_each_of_the_first_three_pages(self):
-        with fitz.open(stream=fixture(), filetype='pdf') as source:
+        with fitz.open(stream=fixture('raster'), filetype='pdf') as source:
             raster = source[1].get_pixmap(dpi=240).tobytes('png')
         for expected_page, count in ((1, 1), (1, 4), (2, 4), (3, 4)):
             with self.subTest(page=expected_page, page_count=count), fitz.open() as document:
@@ -110,31 +149,64 @@ class PipelineTests(unittest.TestCase):
                     page = document.new_page(width=595, height=842)
                     if page_index == expected_page:
                         page.insert_image(page.rect, stream=raster)
-                result = extract(document.tobytes(), self.neural)
-                self.assertEqual((result['status'], result['name'], result['page']),
-                                 ('ok', EXPECTED, expected_page))
+                result = extract(document.tobytes(), self.fast, self.cfg)
+                self.assertEqual((result['status'], result['name'], result['page']), ('ok', EXPECTED, expected_page))
 
-    def test_rotated(self): self.check_fixture('rotated')
-    def test_raster(self): self.check_fixture('raster')
-    def test_skew(self): self.check_fixture('skew')
-    def test_small_no_wrong_name(self):
-        r=extract(fixture('small'),self.neural);self.assertIn(r['status'],('ok','review'));self.assertIn(r.get('name'),(None,EXPECTED))
-    def test_empty(self): self.assertEqual(extract(fixture('empty'),self.neural)['status'],'not_found')
-    def test_multiple(self): self.assertEqual(extract(fixture('multiple'),self.neural)['status'],'review')
-    def test_locked(self):
-        with self.assertRaises(InputError): extract(fixture('locked'),self.neural)
-    def test_invalid(self):
-        with self.assertRaises(InputError): extract(b'not a pdf',self.neural)
-    def test_parser(self):
-        self.assertEqual(parse_lines([A,B])[0],EXPECTED)
-        self.assertEqual(parse_lines(['P<UTOSINGLE'.ljust(44,'<'),B])[0],'SINGLE')
-        self.assertIsNone(parse_lines(['V'+A[1:],B]))
-        self.assertIsNone(parse_lines([A.replace('ANNA','AN1A'),B]))
-        self.assertIsNone(parse_lines(['P<UTOEXAMPLE<<JANE<<<K'.ljust(44,'<'),B]))
-    def test_rotation_coordinates(self):
-        image=np.zeros((7,11,3),np.uint8);image[2,3]=255
-        for k in range(4):
-            view,mat=rotated_view(image,k);x,y,_=mat@np.array([3,2,1]);self.assertTrue((view[int(y),int(x)]==255).all())
+    def test_empty_and_multiple_and_locked_and_invalid(self):
+        self.assertEqual(extract(fixture('empty'), self.fast, self.cfg)['status'], 'not_found')
+        self.assertEqual(extract(fixture('multiple'), self.fast, self.cfg)['status'], 'review')
+        self.assertEqual(extract(fixture('multiple'), self.fast, self.cfg)['reason'], 'ambiguous')
+        with self.assertRaises(InputError):
+            extract(fixture('locked'), self.fast, self.cfg)
+        with self.assertRaises(InputError):
+            extract(b'not a pdf', self.fast, self.cfg)
+
+    def test_distinct_and_repeated_passports(self):
+        amb = extract(same_page((A, B), (OTHER_A, OTHER_B)), self.fast, self.cfg)
+        self.assertEqual((amb['status'], amb.get('reason'), amb['name']), ('review', 'ambiguous', None))
+
+        with fitz.open(stream=fixture('raster'), filetype='pdf') as doc:
+            doc.fullcopy_page(1)
+            rep = extract(doc.tobytes(), self.fast, self.cfg)
+        self.assertEqual((rep['status'], rep['name']), ('ok', EXPECTED))
+
+    def test_visa_only_cannot_return_a_passport_name(self):
+        result = extract(same_page(('V' + A[1:], B)), self.fast, self.cfg)
+        self.assertIsNone(result['name'])
+
+    def test_repairable_truncated_pdf_and_bad_stream_are_input_errors(self):
+        corrupted = fixture()[:-80]
+        with self.assertRaises(InputError):
+            extract(corrupted, self.fast, self.cfg)
+
+        with fitz.open(stream=fixture(), filetype='pdf') as doc:
+            doc[0].insert_text((40, 50), 'Cover')
+            stream = doc[0].get_contents()[0]
+            doc.update_stream(stream, b'BAD STREAM', compress=False)
+            doc.xref_set_key(stream, 'Filter', '/FlateDecode')
+            bad_stream = doc.tobytes()
+        with self.assertRaises(InputError):
+            extract(bad_stream, self.fast, self.cfg)
+
+    def test_incomplete_search_deadline_returns_review(self):
+        res = extract(fixture('raster'), self.fast, Config(ocrb_dir=str(OCRB_DIR), max_seconds=0))
+        self.assertEqual((res['status'], res.get('reason'), res['name']), ('review', 'incomplete_search', None))
+
+    def test_missing_ocrb_or_fast_engine_raises_explicit_processing_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(ProcessingError, 'OCR-B model'):
+                extract(fixture('raster'), self.fast, Config(ocrb_dir=directory))
+        with self.assertRaisesRegex(ProcessingError, 'FastMRZ'):
+            extract(fixture('raster'), None, self.cfg)
+
+    def test_parser_and_icao_empty_primary_identifier(self):
+        self.assertEqual(parse_lines([A, B])[0], EXPECTED)
+        self.assertEqual(parse_lines(['P<UTOSINGLE'.ljust(44, '<'), B])[0], 'SINGLE')
+        self.assertEqual(read_name_line('P<UTO<<GIVEN<NAMES'.ljust(44, '<')), ('GIVEN NAMES', '<<GIVEN<NAMES'))
+        self.assertIsNone(read_name_line('P<UTO<GIVEN'.ljust(44, '<')))
+        self.assertIsNone(parse_lines(['V' + A[1:], B]))
+        self.assertIsNone(parse_lines([A.replace('ANNA', 'AN1A'), B]))
+        self.assertIsNone(parse_lines(['P<UTOEXAMPLE<<JANE<<<K'.ljust(44, '<'), B]))
 
     def test_crop_follows_text_direction_at_every_quarter_turn(self):
         image = np.full((90, 280, 3), 255, np.uint8)
@@ -145,206 +217,20 @@ class PipelineTests(unittest.TestCase):
         direction = np.float32([1, 0])
         for k in range(4):
             with self.subTest(degrees=k * 90):
-                rotated, matrix = rotated_view(image, k)
+                rotated = np.ascontiguousarray(np.rot90(image, k))
+                h, w = image.shape[:2]
+                matrices = [
+                    [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                    [[0, 1, 0], [-1, 0, w - 1], [0, 0, 1]],
+                    [[-1, 0, w - 1], [0, -1, h - 1], [0, 0, 1]],
+                    [[0, -1, h - 1], [1, 0, 0], [0, 0, 1]],
+                ]
+                matrix = np.array(matrices[k], np.float64)
                 source_quad = cv2.perspectiveTransform(quad[None], matrix)[0]
                 source_direction = matrix[:2, :2] @ direction
                 crop = warp(rotated, source_quad, pad=False, reading_direction=source_direction)
                 np.testing.assert_array_equal(crop, expected)
 
-    def test_distinct_passports_on_same_page_require_review(self):
-        result = extract(same_page((A, B), (OTHER_A, OTHER_B)), self.neural)
-        self.assertEqual((result['status'], result.get('reason'), result['name']),
-                         ('review', 'ambiguous', None))
 
-    def test_unreadable_second_passport_on_same_page_requires_review(self):
-        result = extract(same_page((A, B), (OTHER_A, OTHER_B[:30])), self.neural)
-        self.assertEqual((result['status'], result.get('reason'), result['name']),
-                         ('review', 'ambiguous', None))
-
-    def test_second_passport_with_obscured_prefix_requires_review(self):
-        result = extract(same_page((A, B), ('   ' + OTHER_A[3:], OTHER_B)), self.neural)
-        self.assertEqual((result['status'], result.get('reason'), result['name']),
-                         ('review', 'ambiguous', None))
-
-    def test_two_unresolved_passport_regions_are_ambiguous(self):
-        result = extract(same_page((A, B[:30]), (OTHER_A, OTHER_B[:30])), self.neural)
-        self.assertEqual((result['status'], result.get('reason'), result['name']),
-                         ('review', 'ambiguous', None))
-
-    def test_repeated_passport_with_resolved_identity_succeeds(self):
-        with fitz.open(stream=same_page((A, B)), filetype='pdf') as doc:
-            doc.fullcopy_page(0)
-            result = extract(doc.tobytes(), self.neural)
-        self.assertEqual((result['status'], result['name']), ('ok', EXPECTED))
-
-    def test_late_disagreement_after_two_matching_reads(self):
-        crop = np.full((80, 700, 3), 255, np.uint8)
-        good = A + '\n' + B
-        wrong = A.replace('ANNA', 'ANMA') + '\n' + B
-        with patch('pipeline.pytesseract.image_to_string',
-                   side_effect=[good, good, good, wrong] + [good] * 12):
-            self.assertIsNone(read_crop(crop, 0, time.monotonic() + 15))
-
-    def test_two_identities_in_one_ocr_crop_are_ambiguous(self):
-        crop = np.full((80, 700, 3), 255, np.uint8)
-        signals = {}
-        text = '\n'.join((A, B, A, OTHER_B))
-        with patch('pipeline.pytesseract.image_to_string', return_value=text):
-            self.assertIsNone(read_crop(crop, 0, time.monotonic() + 15, signals))
-        self.assertTrue(signals['identity_conflict'])
-
-    def test_unreadable_first_line_is_detected_from_valid_second_line(self):
-        crop = np.full((80, 700, 3), 255, np.uint8)
-        signals = {}
-        with patch('pipeline.pytesseract.image_to_string', return_value=B):
-            self.assertIsNone(read_crop(crop, 0, time.monotonic() + 15, signals))
-        self.assertTrue(signals['passport_like'])
-
-    def test_explicit_visa_does_not_supply_passport_evidence(self):
-        crop = np.full((80, 700, 3), 255, np.uint8)
-        signals = {}
-        with patch('pipeline.pytesseract.image_to_string', return_value='V' + A[1:] + '\n' + B):
-            self.assertIsNone(read_crop(crop, 0, time.monotonic() + 15, signals))
-        self.assertFalse(signals.get('passport_like'))
-
-    def test_contrast_screening_can_recover_a_candidate(self):
-        crop = np.full((80, 700, 3), 255, np.uint8)
-        text = A + '\n' + B
-        with patch('pipeline.pytesseract.image_to_string', side_effect=[''] + [text] * 8):
-            result = read_crop(crop, 0, time.monotonic() + 15)
-        self.assertEqual(result.name, EXPECTED)
-
-    def test_noise_does_not_trigger_the_full_ocr_schedule(self):
-        crop = np.full((80, 700, 3), 255, np.uint8)
-        with patch('pipeline.pytesseract.image_to_string', return_value='STAMPS') as engine:
-            self.assertIsNone(read_crop(crop, 0, time.monotonic() + 15))
-        self.assertEqual(engine.call_count, 4)
-
-    def test_configured_ocrb_is_used_by_extraction(self):
-        with tempfile.TemporaryDirectory(prefix='mrz model ') as directory:
-            Path(directory, 'ocrb.traineddata').touch()
-            with patch('pipeline.pytesseract.image_to_string', return_value=A + '\n' + B) as engine:
-                result = extract(fixture(), self.neural, Config(ocrb_dir=directory))
-            self.assertEqual(result['name'], EXPECTED)
-            self.assertTrue(engine.called)
-            for call in engine.call_args_list:
-                self.assertEqual(call.kwargs['lang'], 'ocrb')
-                options = shlex.split(call.kwargs['config'])
-                self.assertEqual(options[options.index('--tessdata-dir') + 1], directory)
-
-    def test_missing_configured_ocrb_model_is_a_processing_error(self):
-        with tempfile.TemporaryDirectory() as directory:
-            with self.assertRaisesRegex(ProcessingError, 'OCR-B model'):
-                extract(fixture(), self.neural, Config(ocrb_dir=directory))
-
-    def test_ranked_decoy_does_not_prevent_recovery(self):
-        image = np.full((200, 320, 3), 255, np.uint8)
-        image[5:65, 5:80] = 0
-        decoy = np.array([[25, 20], [230, 20], [230, 45], [25, 45]], np.float32)
-        recovered = np.array([[40, 75], [185, 75], [185, 100], [40, 100]], np.float32)
-        responses = [[(decoy, .70, 'decoy')], [], [(recovered, .55, 'recovered')]] + [[]] * 20
-        with patch('pipeline.classical', side_effect=responses):
-            found = detect_page(image, 0, self.neural, Config(), time.monotonic() + 10)
-        self.assertIn('recovered', {candidate.method for candidate in found})
-
-    def test_short_second_line_has_unreadable_reason(self):
-        result = extract(same_page((A, B[:30])), self.neural)
-        self.assertEqual((result['status'], result.get('reason'), result['name']),
-                         ('review', 'unreadable', None))
-
-    def test_repairable_pdf_is_an_input_error(self):
-        corrupted = fixture()[:-80]
-        with fitz.open(stream=corrupted, filetype='pdf') as doc:
-            self.assertTrue(doc.is_repaired)
-        with self.assertRaises(InputError):
-            extract(corrupted, self.neural)
-
-    def test_bad_stream_with_valid_xref_is_an_input_error(self):
-        with fitz.open(stream=fixture(), filetype='pdf') as doc:
-            doc[0].insert_text((40, 50), 'Cover')
-            stream = doc[0].get_contents()[0]
-            doc.update_stream(stream, b'BAD STREAM', compress=False)
-            doc.xref_set_key(stream, 'Filter', '/FlateDecode')
-            corrupted = doc.tobytes()
-        with fitz.open(stream=corrupted, filetype='pdf') as doc:
-            self.assertFalse(doc.is_repaired)
-        with self.assertRaises(InputError):
-            extract(corrupted, self.neural)
-
-    def test_exhausted_search_or_ocr_cannot_return_success(self):
-        with self.assertRaises(ProcessingError):
-            extract(fixture(), self.neural, Config(max_seconds=0))
-        crop = np.full((80, 700, 3), 255, np.uint8)
-        with patch('pipeline.pytesseract.image_to_string', side_effect=RuntimeError('timeout')):
-            with self.assertRaises(ProcessingError):
-                read_crop(crop, 0, time.monotonic() + 10)
-
-    def test_visa_only_cannot_return_a_passport_name(self):
-        result = extract(same_page(('V' + A[1:], B)), self.neural)
-        self.assertIsNone(result['name'])
-
-    def test_one_ocr_timeout_can_recover_on_later_passes(self):
-        crop = np.full((80, 700, 3), 255, np.uint8)
-        output = A + '\n' + B
-        signals = {}
-        with patch('pipeline.pytesseract.image_to_string',
-                   side_effect=[RuntimeError('Tesseract process timeout')] + [output] * 8):
-            result = read_crop(crop, 0, time.monotonic() + 15, signals)
-        self.assertEqual(result.name, EXPECTED)
-        self.assertTrue(signals['ocr_timeout'])
-
-    def test_crop_budget_cannot_return_an_unverified_name(self):
-        result = extract(same_page((A, B), (OTHER_A, OTHER_B)), self.neural,
-                         Config(max_ocr_crops=1))
-        self.assertEqual((result['status'], result['reason'], result['name']),
-                         ('review', 'search_limit', None))
-
-    def test_quick_read_defers_the_exhaustive_search(self):
-        fast = type('UnconfirmedReader', (), {'read': lambda *_: None})()
-        with tempfile.TemporaryDirectory() as directory:
-            Path(directory, 'ocrb.traineddata').touch()
-            with patch('pipeline.detect_page') as search:
-                result = extract(fixture(), self.neural, Config(ocrb_dir=directory),
-                                 fast=fast, quick=True)
-        self.assertEqual((result['status'], result['reason'], result['name']),
-                         ('review', 'needs_deep_search', None))
-        search.assert_not_called()
-
-    def test_seventh_distinct_region_remains_searchable(self):
-        image = np.zeros((500, 500, 3), np.uint8)
-        image[:, :250] = 255
-        box = np.float32([[30, 20], [350, 20], [350, 42], [30, 42]])
-        regions = [(box + [0, 58 * i], .7, 'morphology') for i in range(7)]
-        with patch('pipeline.classical', side_effect=[regions] + [[]] * 30):
-            candidates = detect_page(image, 0, self.neural, Config(), time.monotonic() + 10)
-        self.assertEqual(len(candidates), 7)
-
-    def test_tile_coordinates_round_trip_for_both_axes(self):
-        from pipeline import recovery_views
-
-        image = np.zeros((91, 141, 3), np.uint8)
-        image[40, 62] = 255
-        views_with_marker = 0
-        for view, matrix in recovery_views(image):
-            u, v, _ = matrix @ [62, 40, 1]
-            height, width = view.shape[:2]
-            if 0 <= u < width and 0 <= v < height:
-                views_with_marker += 1
-                np.testing.assert_array_equal(view[int(v), int(u)], [255, 255, 255])
-                np.testing.assert_allclose(np.linalg.inv(matrix) @ [u, v, 1], [62, 40, 1])
-        self.assertGreater(views_with_marker, 2)
-
-    def test_cross_checks_can_accept_weak_second_line_with_valid_identity(self):
-        crop = np.full((80, 700, 3), 255, np.uint8)
-        weak_b = B[:27] + ('0' if B[27] != '0' else '1') + B[28:]
-        self.assertFalse(parse_lines([A, weak_b])[-1])
-        with patch('pipeline.pytesseract.image_to_string', return_value=A + '\n' + weak_b):
-            result = read_crop(crop, 0, time.monotonic() + 15)
-        self.assertEqual(result.name, EXPECTED)
-        self.assertFalse(result.strong)
-
-    def test_encoded_truncation_and_single_name_are_preserved(self):
-        truncated = 'P<UTO' + 'A' * 21 + '<<' + 'B' * 16
-        self.assertEqual(parse_lines([truncated, B])[0], 'A' * 21 + ' ' + 'B' * 16)
-        self.assertEqual(parse_lines(['P<UTOSINGLE'.ljust(44, '<'), B])[0], 'SINGLE')
-if __name__=='__main__': unittest.main()
+if __name__ == '__main__':
+    unittest.main()

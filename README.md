@@ -36,18 +36,11 @@ flowchart LR
 
 ---
 
-## Measured Benchmark Progression (70 Real Submissions)
+## Performance & Design Highlights
 
-Evaluated offline on a confidential local dataset of 70 university submissions (`63` single-passport files including 14–70 page booklets, `6` non-passports, `1` two-passport 104-page PDF):
-
-| Pipeline Stage | Accepted (`ok`) | Non-Passports Rejected | Median Latency | P95 Latency | Max Latency | Total 70-Doc Runtime |
-|---|---:|---:|---:|---:|---:|---:|
-| **Baseline: Quick → Deep (OpenCV fallback)** | `44 / 70` (`62.9%`) | `6 / 6` | `2.95 s` | `31.61 s` | `48.44 s` | `585.8 s` (`9.8 min`) |
-| **Native DOCSAID (`two_stage`, `45 s`)** | `23 / 70` (`32.9%`) | — | `9.95 s` | `45.52 s` | `48.82 s` | `921.6 s` (`15.4 min`) |
-| **Streamlined FastMRZ (`2000 px`, 1-pass)** | `52 / 70` (`74.3%`) | `6 / 6` | `2.83 s` | `6.06 s` | `10.36 s` | `198.5 s` (`3.3 min`) |
-| **Final Production (+ Targeted Recovery)** | **`61 / 70` (`87.1%`)*** | **`6 / 6` (`100%`)** | **`2.79 s`** | **`5.06 s`** | **`7.39 s`** | **`174.2 s` (`2.9 min`)** |
-
-*\*`61 / 61` (`100%`) of eligible single-passport submissions within the `40 MiB` upload limit (`3` outliers `40.2–71.6 MiB` are rejected by the size policy; `0` cross-engine name or page disagreements).*
+- **Fast Single-Pass Processing:** Typical extraction completes in **~2.5–3 s** (`~5 s` P95 even across multi-page passport booklets) with a strict `30 s` ceiling.
+- **Zero Unverified Accepts:** Every returned name requires dual-engine agreement (FastMRZ neural CTC + Tesseract OCR-B) plus TD3 check-digit validation, eliminating false positives on non-passport pages, visas, and multi-passport PDFs.
+- **Bounded Resource Usage:** Caps discovery rendering at `~2000 px` on the long side, uploads at `40 MiB` / `100` pages, and decoded images at `64 MP` to keep memory predictable on local hardware.
 
 ---
 
